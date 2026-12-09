@@ -11,12 +11,13 @@ import { espeakVoiceExists } from "./espeak-voice.ts"
 import { spawn, type ChildProcess } from "node:child_process"
 import { appendFileSync, existsSync, writeFileSync, mkdirSync, unlinkSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
+import { stateDir } from "./state-dir.ts"
 
 // No leer mensajes viejos (p. ej. historial sincronizado al abrir una sesión antigua)
 const MAX_AGE_MS = 2 * 60_000
 
 // Depuración y archivos de trabajo
-const WORK_DIR = process.env.TTS_WORK_DIR ?? "/tmp/opencode"
+const WORK_DIR = stateDir()
 const DEBUG_FILE = `${WORK_DIR}/tts-debug.log`
 const LOCK_DIR = `${WORK_DIR}/tts-spoken`
 const debug = (message: string) => {
