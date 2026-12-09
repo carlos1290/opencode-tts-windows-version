@@ -116,6 +116,7 @@ Antes se generaba todo el audio antes de empezar. Ahora:
 - `docs/CHANGELOG.md`.
 - Este reporte y el reporte técnico.
 - GitHub Actions corre tests + typecheck en Node 22.
+- CI remoto verificado `success`; run `48362749622`.
 - CI no escucha audio; no tiene Piper ni parlante.
 
 **Tag:** `v1.0.0`

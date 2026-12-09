@@ -51,7 +51,7 @@ npm run typecheck   tsc --noEmit; OK
 
 - Escucha audible por el usuario en el parlante real.
 - Reinicio completo de la sesión/servicio OpenCode en proceso actual; se usó `opencode run --standalone` y proceso OpenCode simulado sin cortar esta conversación.
-- CI remoto de GitHub Actions todavía no se consulta; el workflow quedó agregado localmente.
+- CI remoto verificado: GitHub Actions `CI`, run `48362749622`, `completed/success`, push `main`, commit `91eda17`. Verifica tests + typecheck; no verifica audio.
 - Caso multi-instancia con audio simultáneo en procesos separados; se corrigió WAV y claims, pero no hay lock de reproducción entre procesos.
 
 ---
@@ -269,7 +269,7 @@ wav        = WORK_DIR/tts-PID-TIMESTAMP-N.wav
 | `Alicia` | Cumplido + test parser + check | `spd-say -L` real `Spanish (Latin America)+Alicia`. |
 | Contexto menor | Parcial honesto | API verificada sin `limit`; evita segunda `session.idle`; no puede pedir solo último. |
 | Docs | Cumplido | README + PLAN + CHANGELOG. |
-| CI | Cumplido local | `.github/workflows/ci.yml`; remoto no consultado. |
+| CI | Cumplido local + remoto | `.github/workflows/ci.yml`; GitHub Actions run `48362749622` `success`. Sin audio. |
 | Reporte técnico | Cumplido | este archivo. |
 | Reporte criollo | Cumplido | `REPORTE-CRIOLLO.md`. |
 | Fuente live instalada | Cumplido | `scripts/install.sh`. Reinicio completo pendiente. |
@@ -494,7 +494,7 @@ o restaurar `~/backups/opencode-tts-2026-12-09/index.ts`.
 7. Más pruebas chunk boundary, abreviaciones, números españoles, tablas complejas, Unicode.
 8. Medición `gapMs`, `synthesisRtf`, `underruns`, `stopLatencyMs`.
 9. Migración desde `/tmp/opencode` legacy si se requiere.
-10. Release notes + remote CI check + push.
+10. Release notes + auditoría multi-instancia.
 
 ---
 
