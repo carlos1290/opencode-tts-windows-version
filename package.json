@@ -1,6 +1,6 @@
 {
   "name": "opencode-tts",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Plugin de OpenCode que lee en voz alta cada respuesta, con Piper y respaldo espeak-ng.",
   "type": "module",
