@@ -3,6 +3,7 @@
 import { Plugin } from "@opencode/plugin"
 import { clean, truncate, extract } from "./text.ts"
 import { claim as claimLock, release as releaseLock, messageKey } from "./state.ts"
+import { cleanOldWavs } from "./cleanup.ts"
 import { spawn, type ChildProcess } from "node:child_process"
 import { appendFileSync, existsSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
@@ -22,9 +23,11 @@ const debug = (message: string) => {
   }
 }
 
+
 export default Plugin.define({
   id: "tts",
   async setup(ctx: any) {
+    cleanOldWavs(WORK_DIR)
     const options = (ctx.options ?? {}) as {
       engine?: string
       speed?: number
@@ -148,7 +151,7 @@ export default Plugin.define({
         // Piper igual probará; si no puede escribir, caerá al respaldo
       }
 
-      const wav = `${WORK_DIR}/tts-${++utterance}.wav`
+      const wav = `${WORK_DIR}/tts-${process.pid}-${Date.now()}-${++utterance}.wav`
       return new Promise((resolve) => {
         let piperFinished = false
         let finished = false
