@@ -4,6 +4,8 @@ import { Plugin } from "@opencode/plugin"
 import { clean, truncate, extract } from "./text.ts"
 import { claim as claimLock, release as releaseLock, messageKey, isMessageTooOld } from "./state.ts"
 import { cleanOldWavs } from "./cleanup.ts"
+import { chunk } from "./chunk.ts"
+import { wavDurationSeconds } from "./wav.ts"
 import { spawn, type ChildProcess } from "node:child_process"
 import { appendFileSync, existsSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
@@ -37,6 +39,7 @@ export default Plugin.define({
       voice?: string
       module?: string
       rate?: number
+      maxMinutes?: number
       limit?: number
     }
     const limit = options.limit ?? 0 // 0 = sin límite: leer la respuesta completa
@@ -47,10 +50,13 @@ export default Plugin.define({
       options.piperVoice ?? `${homedir()}/.local/share/piper/voices/es_ES-sharvard-medium.onnx`
     const speed = Math.min(Math.max(options.speed ?? 1.25, 0.5), 3)
     const lengthScale = Math.min(Math.max(1 / speed, 0.33), 2)
+    const requestedMaxMinutes = Number(options.maxMinutes ?? 30)
+    const maxMinutes = Math.max(25, Number.isFinite(requestedMaxMinutes) ? requestedMaxMinutes : 30)
+    const maxSpeechSeconds = maxMinutes * 60
 
     // --- Motor de respaldo: espeak-ng vía spd-say ---------------------------
     const lang = options.lang ?? "es"
-    const voice = options.voice ?? "Alicia"
+    let voiceName: string | undefined = options.voice ?? "Alicia"
     const module = options.module ?? "espeak-ng"
     const rate = options.rate ?? 0
 
@@ -70,12 +76,8 @@ export default Plugin.define({
     let espeakProc: ChildProcess | undefined
     let piperProc: ChildProcess | undefined
     let playerProc: ChildProcess | undefined
-    let utterance = 0
 
-    // Cancela cualquier lectura en curso iniciada por ESTE plugin.
-    // Nunca mata procesos ajenos; el cancel global de speech-dispatcher se usa
-    // únicamente cuando hay un spd-say propio activo y sin bloquear el event loop.
-    function cancel() {
+    function killOwnProcesses(sessionID?: string): boolean {
       const hadEspeak = Boolean(espeakProc)
       piperProc?.kill()
       playerProc?.kill()
@@ -85,14 +87,27 @@ export default Plugin.define({
       espeakProc = undefined
       if (hadEspeak) {
         try {
-          const cancelDispatcher = spawn("spd-say", ["-C"], { stdio: "ignore" })
-          cancelDispatcher.on("error", () => {
-            // speech-dispatcher quizá no esté corriendo; nada que cancelar
-          })
+          const cancelDispatcher = spawn("spd-say", [sessionID ? "-S" : "-C"], { stdio: "ignore" })
+          cancelDispatcher.on("error", () => {})
         } catch {
           // speech-dispatcher quizá no esté corriendo; nada que cancelar
         }
       }
+      return hadEspeak
+    }
+
+    // Cancela lo pendiente y lo que suena. Sin sessionID cancela todo;
+    // con sessionID cancela solo lo de esa sesión y no toca a las demás.
+    function cancel(sessionID?: string): void {
+      const applies = (request: { sessionID: string }) => !sessionID || request.sessionID === sessionID
+      const kept: SpeechRequest[] = []
+      for (const request of speechQueue) {
+        if (applies(request)) { request.cancelled = true; request.resolve(true) } else kept.push(request)
+      }
+      speechQueue = kept
+      const shouldKillCurrent = currentRequest ? applies(currentRequest) : !sessionID
+      if (currentRequest && applies(currentRequest)) currentRequest.cancelled = true
+      if (shouldKillCurrent) killOwnProcesses(sessionID)
     }
 
     function removeFile(path: string): void {
@@ -103,149 +118,271 @@ export default Plugin.define({
       }
     }
 
-    // Respaldo: espeak-ng con spd-say. Devuelve si el proceso se inició/completó sin error.
-    function speakEspeak(text: string): Promise<boolean> {
-      const args = ["-o", module, "-l", lang, "-y", voice]
+    type SpeechResult = "ok" | "failed" | "cancelled"
+    interface SynthesisResult { status: SpeechResult; wav?: string; durationSec?: number }
+    interface SpeechRequest {
+      id: number
+      sessionID: string
+      chunks: string[]
+      cancelled: boolean
+      resolve: (ok: boolean) => void
+      failed: boolean
+      totalDurationSec: number
+      startedAt: number
+      firstAudioAt?: number
+      chunksPlayed: number
+    }
+
+    interface SpeechStats {
+      sessionID: string
+      ok: boolean
+      cancelled: boolean
+      chunksPlayed: number
+      totalDurationSec: number
+      firstAudioMs: number
+      elapsedMs: number
+    }
+
+    let speechQueue: SpeechRequest[] = []
+    let currentRequest: SpeechRequest | undefined
+    let queueRunning = false
+    let lastSpeechStats: SpeechStats | undefined
+    let requestID = 0
+    let utterance = 0
+
+    function newWav(): string {
+      const wav = `${WORK_DIR}/tts-${process.pid}-${Date.now()}-${++utterance}.wav`
+      try { mkdirSync(WORK_DIR, { recursive: true }) } catch { /* Piper dirá si no puede escribir */ }
+      return wav
+    }
+
+    function speakEspeak(text: string, request?: SpeechRequest): Promise<SpeechResult> {
+      if (request?.cancelled) return Promise.resolve("cancelled")
+      const args = ["-w", "-o", module, "-l", lang]
+      if (voiceName) args.push("-y", voiceName)
       if (rate !== 0) args.push("-r", String(rate))
       args.push(text)
-      log(`hablando con espeak-ng (${text.length} caracteres)`)
       return new Promise((resolve) => {
         let settled = false
-        const finish = (ok: boolean) => {
+        let proc: ChildProcess
+        const finish = (result: SpeechResult) => {
           if (settled) return
           settled = true
           if (espeakProc === proc) espeakProc = undefined
-          resolve(ok)
+          resolve(result)
         }
-        let proc: ChildProcess
-        try {
-          proc = spawn("spd-say", args, { stdio: "ignore" })
-        } catch (error: any) {
+        try { proc = spawn("spd-say", args, { stdio: "ignore" }) } catch (error: any) {
           debug(`spd-say no disponible (${error?.message ?? error})`)
-          resolve(false)
+          resolve(request?.cancelled ? "cancelled" : "failed")
           return
         }
         espeakProc = proc
+        if (request && !request.firstAudioAt) request.firstAudioAt = Date.now()
         proc.on("error", (error) => {
           debug(`spd-say: ${error.message}`)
-          finish(false)
+          finish(request?.cancelled ? "cancelled" : "failed")
         })
         proc.on("close", (code, signal) => {
-          if (signal) return finish(true) // cancelado a propósito; no es fallo del mensaje
+          if (signal || request?.cancelled) return finish("cancelled")
           if (code !== 0) debug(`spd-say falló (código ${code})`)
-          finish(code === 0)
+          finish(code === 0 ? "ok" : "failed")
         })
       })
     }
 
-    // Motor principal: Piper sintetiza a WAV y paplay reproduce.
-    // Devuelve true si se reprodujo (o reprodujo el respaldo), false si falló todo,
-    // y true si fue cancelado explícitamente para no volver a leer por error.
-    function say(text: string): Promise<boolean> {
-      cancel()
-      if (engine !== "piper") return speakEspeak(text)
-
-      try {
-        mkdirSync(WORK_DIR, { recursive: true })
-      } catch {
-        // Piper igual probará; si no puede escribir, caerá al respaldo
-      }
-
-      const wav = `${WORK_DIR}/tts-${process.pid}-${Date.now()}-${++utterance}.wav`
+    function synthesizePiper(text: string, request: SpeechRequest): Promise<SynthesisResult> {
+      if (request.cancelled) return Promise.resolve({ status: "cancelled" })
+      const wav = newWav()
       return new Promise((resolve) => {
-        let piperFinished = false
-        let finished = false
-        const finish = (ok: boolean) => {
-          if (finished) return
-          finished = true
-          resolve(ok)
-        }
-        const speakFallback = async (reason: string) => {
-          debug(`${reason}; uso espeak-ng`)
-          finish(await speakEspeak(text))
-        }
-
+        let settled = false
         let child: ChildProcess
+        const finish = (result: SynthesisResult) => {
+          if (settled) return
+          settled = true
+          if (piperProc === child) piperProc = undefined
+          resolve(result)
+        }
+        const fail = (reason: string) => {
+          debug(reason)
+          removeFile(wav)
+          finish({ status: request.cancelled ? "cancelled" : "failed" })
+        }
         try {
-          child = spawn(
-            piperBin,
-            ["-m", piperVoice, "--length_scale", String(lengthScale), "--sentence_silence", "0.15", "-f", wav, "-q"],
-            { stdio: ["pipe", "ignore", "ignore"] },
-          )
+          child = spawn(piperBin, [
+            "-m", piperVoice, "--length_scale", String(lengthScale),
+            "--sentence_silence", "0.15", "-f", wav, "-q",
+          ], { stdio: ["pipe", "ignore", "ignore"] })
         } catch (error: any) {
-          debug(`piper no disponible (${error?.message ?? error}); uso espeak-ng`)
-          void speakFallback("piper no disponible").catch(() => finish(false))
+          debug(`piper no disponible (${error?.message ?? error})`)
+          removeFile(wav)
+          resolve({ status: request.cancelled ? "cancelled" : "failed" })
           return
         }
         piperProc = child
         child.stdin?.on("error", (error) => debug(`stdin de piper: ${error.message}`))
-        try {
-          child.stdin?.write(text)
-          child.stdin?.end()
-        } catch (error: any) {
+        try { child.stdin?.write(text); child.stdin?.end() } catch (error: any) {
           debug(`no se pudo enviar texto a piper: ${error?.message ?? error}`)
-          // el cierre/error del proceso disparará el respaldo si corresponde
         }
-        child.on("error", (error) => {
-          if (piperFinished) return
-          piperFinished = true
-          if (piperProc === child) piperProc = undefined
-          removeFile(wav)
-          if (finished) return
-          debug(`piper no disponible (${error.message}); uso espeak-ng`)
-          void speakFallback("piper no disponible").catch(() => finish(false))
-        })
+        child.on("error", (error) => { if (!settled) fail(`piper no disponible (${error.message})`) })
         child.on("close", (code, signal) => {
-          if (piperFinished) return
-          piperFinished = true
-          if (piperProc === child) piperProc = undefined
-          if (signal) { // cancelado a propósito; no hablar
-            removeFile(wav)
-            return finish(true)
-          }
-          if (code !== 0) {
-            removeFile(wav)
-            void speakFallback(`piper falló (código ${code})`).catch(() => finish(false))
-            return
+          if (settled) return
+          if (signal || request.cancelled) { removeFile(wav); return finish({ status: "cancelled" }) }
+          if (code !== 0) return fail(`piper falló (código ${code})`)
+          finish({ status: "ok", wav, durationSec: wavDurationSeconds(wav) })
+        })
+      })
+    }
+
+    function playPaplay(wav: string, request: SpeechRequest): Promise<SpeechResult> {
+      if (request.cancelled) { removeFile(wav); return Promise.resolve("cancelled") }
+      return new Promise((resolve) => {
+        let settled = false
+        let player: ChildProcess
+        const finish = (result: SpeechResult) => {
+          if (settled) return
+          settled = true
+          if (playerProc === player) playerProc = undefined
+          removeFile(wav)
+          resolve(result)
+        }
+        try { player = spawn("paplay", [wav], { stdio: ["ignore", "ignore", "pipe"] }) } catch (error: any) {
+          debug(`paplay no disponible (${error?.message ?? error})`)
+          removeFile(wav)
+          resolve(request.cancelled ? "cancelled" : "failed")
+          return
+        }
+        playerProc = player
+        if (!request.firstAudioAt) request.firstAudioAt = Date.now()
+        let stderr = ""
+        player.stderr?.on("data", (chunk) => {
+          if (stderr.length < 2000) stderr += String(chunk).slice(0, 2000 - stderr.length)
+        })
+        player.on("error", (error) => {
+          debug(`paplay no disponible (${error.message})`)
+          finish(request.cancelled ? "cancelled" : "failed")
+        })
+        player.on("close", (code, signal) => {
+          if (signal || request.cancelled) return finish("cancelled")
+          if (code === 0) return finish("ok")
+          debug(`paplay falló (${stderr.trim() || `código ${code}`})`)
+          finish("failed")
+        })
+      })
+    }
+
+    async function processRequest(request: SpeechRequest): Promise<boolean> {
+      if (request.cancelled) return true
+      const maxSeconds = maxSpeechSeconds
+      let prefetch: Promise<SynthesisResult> | undefined
+      if (engine === "piper") prefetch = synthesizePiper(request.chunks[0], request)
+
+      for (let i = 0; i < request.chunks.length; i++) {
+        const text = request.chunks[i]
+        let result: SpeechResult
+
+        if (engine === "piper") {
+          const synthesis = await prefetch!
+          prefetch = undefined
+          if (synthesis.status === "cancelled" || request.cancelled) {
+            if (synthesis.wav) removeFile(synthesis.wav)
+            return true
           }
 
-          let player: ChildProcess
-          try {
-            player = spawn("paplay", [wav], { stdio: ["ignore", "ignore", "pipe"] })
-          } catch (error: any) {
-            removeFile(wav)
-            debug(`paplay no disponible (${error?.message ?? error}); uso espeak-ng`)
-            void speakFallback("paplay no disponible").catch(() => finish(false))
-            return
+          if (synthesis.status === "ok" && synthesis.wav) {
+            const durationSec = synthesis.durationSec ?? 0
+            if (maxSeconds > 0 && request.totalDurationSec + durationSec > maxSeconds) {
+              debug(`techo maxMinutes=${maxMinutes} alcanzado; no se sintetizan más fragmentos`)
+              removeFile(synthesis.wav)
+              return !request.failed
+            }
+            request.totalDurationSec += durationSec
+
+            if (i + 1 < request.chunks.length && (maxSeconds === 0 || request.totalDurationSec < maxSeconds)) {
+              prefetch = synthesizePiper(request.chunks[i + 1], request)
+            }
+            if (request.cancelled) { removeFile(synthesis.wav); return true }
+
+            const played = await playPaplay(synthesis.wav, request)
+            if (played === "cancelled" || request.cancelled) return true
+            if (played === "ok") {
+              result = "ok"
+            } else {
+              debug("paplay falló; uso espeak-ng")
+              result = await speakEspeak(text, request)
+            }
+          } else {
+            debug(`${synthesis.status}; uso espeak-ng`)
+            result = await speakEspeak(text, request)
           }
-          playerProc = player
-          let stderr = ""
-          player.stderr?.on("data", (chunk) => {
-            if (stderr.length < 2000) stderr += String(chunk).slice(0, 2000 - stderr.length)
-          })
-          let playerFinished = false
-          player.on("error", (error) => {
-            if (playerFinished) return
-            playerFinished = true
-            if (playerProc === player) playerProc = undefined
-            removeFile(wav)
-            if (finished) return
-            debug(`paplay no disponible (${error.message}); uso espeak-ng`)
-            void speakFallback("paplay no disponible").catch(() => finish(false))
-          })
-          player.on("close", (pCode, pSignal) => {
-            if (playerFinished) return
-            playerFinished = true
-            if (playerProc === player) playerProc = undefined
-            removeFile(wav)
-            if (pSignal) return finish(true) // cancelado a propósito
-            if (pCode === 0) return finish(true)
-            const detail = stderr.trim() || `código ${pCode}`
-            debug(`paplay falló (${detail}); uso espeak-ng`)
-            void speakFallback("paplay falló").catch(() => finish(false))
-          })
+        } else {
+          result = await speakEspeak(text, request)
+        }
+
+        if (result === "ok") request.chunksPlayed++
+        if (result === "cancelled" || request.cancelled) return true
+        if (result === "failed") {
+          request.failed = true
+          if (prefetch) {
+            const pending = await prefetch
+            prefetch = undefined
+            if (pending.wav) removeFile(pending.wav)
+            // Si hay síntesis viva, matarla no afecta a otras sesiones.
+            piperProc?.kill()
+            piperProc = undefined
+          }
+          return false
+        }
+      }
+      return !request.failed
+    }
+
+    async function runQueue(): Promise<void> {
+      if (queueRunning) return
+      queueRunning = true
+      while (speechQueue.length > 0) {
+        const request = speechQueue.shift()!
+        currentRequest = request
+        let ok = true
+        if (!request.cancelled) ok = await processRequest(request)
+        const elapsedMs = Date.now() - request.startedAt
+        const firstAudioMs = request.firstAudioAt ? request.firstAudioAt - request.startedAt : -1
+        lastSpeechStats = {
+          sessionID: request.sessionID,
+          ok,
+          cancelled: request.cancelled,
+          chunksPlayed: request.chunksPlayed,
+          totalDurationSec: request.totalDurationSec,
+          firstAudioMs,
+          elapsedMs,
+        }
+        log(`listo (${request.chunksPlayed} fragmentos, ${Math.round(request.totalDurationSec)}s de audio, primer sonido ${firstAudioMs < 0 ? "n/a" : `${firstAudioMs}ms`}, total ${elapsedMs}ms${request.cancelled ? ", cancelado" : ""})`)
+        request.resolve(request.cancelled || ok)
+        currentRequest = undefined
+      }
+      queueRunning = false
+    }
+
+    function say(text: string, sessionID: string = "default"): Promise<boolean> {
+      const chunks = chunk(text.trim(), 300)
+      if (chunks.length === 0) return Promise.resolve(false)
+      if (chunks[0].length > 120) {
+        const firstPieces = chunk(chunks[0], 120)
+        if (firstPieces.length > 1) chunks.splice(0, 1, ...firstPieces)
+      }
+      log(`hablando con ${engine === "piper" ? "piper" : "espeak-ng"} (${text.length} caracteres, ${chunks.length} fragmentos, velocidad x${speed})`)
+      return new Promise((resolve) => {
+        speechQueue.push({
+          id: ++requestID,
+          sessionID,
+          chunks,
+          cancelled: false,
+          resolve,
+          failed: false,
+          totalDurationSec: 0,
+          startedAt: Date.now(),
+          chunksPlayed: 0,
         })
-        log(`hablando con piper (${text.length} caracteres, velocidad x${speed})`)
+        void runQueue()
       })
     }
 
@@ -284,7 +421,7 @@ export default Plugin.define({
           lastSpoken.set(sessionID, key)
           let played = false
           try {
-            played = await say(spoken)
+            played = await say(spoken, sessionID)
           } catch (error) {
             if (lastSpoken.get(sessionID) === key) lastSpoken.delete(sessionID)
             if (acquired) releaseLock(LOCK_DIR, key)
@@ -297,7 +434,7 @@ export default Plugin.define({
           return
         }
         // Sin respuesta que repetir (sesión vacía): al menos confirma el encendido.
-        if (force && opts?.prefix) await say(opts.prefix)
+        if (force && opts?.prefix) await say(opts.prefix, sessionID)
       } catch (error: any) {
         log("error:", error?.message ?? error)
       }
@@ -328,7 +465,7 @@ export default Plugin.define({
       editor.add({
         name: "tts-stop",
         description: "Silenciar la lectura en voz alta",
-        execute: async () => cancel(),
+        execute: async (input: any) => cancel(typeof input?.sessionID === "string" ? input.sessionID : undefined),
       })
       editor.add({
         name: "tts-off",
@@ -357,7 +494,7 @@ export default Plugin.define({
           if (typeof sessionID === "string" && sessionID) {
             await speakLast(sessionID, { force: true, prefix: "Voz activada." })
           } else {
-            say("Voz activada.")
+            await say("Voz activada.", typeof input?.sessionID === "string" ? input.sessionID : "tts-on")
           }
         },
       })
