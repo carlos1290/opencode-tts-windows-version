@@ -3,7 +3,7 @@
 import { Plugin } from "@opencode/plugin"
 import { clean, truncate, extract } from "./text.ts"
 import { claim as claimLock, release as releaseLock, messageKey } from "./state.ts"
-import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+import { spawn, type ChildProcess } from "node:child_process"
 import { appendFileSync, existsSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
 
@@ -69,18 +69,26 @@ export default Plugin.define({
     let playerProc: ChildProcess | undefined
     let utterance = 0
 
-    // Cancela cualquier lectura en curso o en cola (cualquier motor).
+    // Cancela cualquier lectura en curso iniciada por ESTE plugin.
+    // Nunca mata procesos ajenos; el cancel global de speech-dispatcher se usa
+    // únicamente cuando hay un spd-say propio activo y sin bloquear el event loop.
     function cancel() {
+      const hadEspeak = Boolean(espeakProc)
       piperProc?.kill()
       playerProc?.kill()
       espeakProc?.kill()
       piperProc = undefined
       playerProc = undefined
       espeakProc = undefined
-      try {
-        spawnSync("spd-say", ["-C"], { stdio: "ignore", timeout: 2000 })
-      } catch {
-        // speech-dispatcher quizá no esté corriendo; nada que cancelar
+      if (hadEspeak) {
+        try {
+          const cancelDispatcher = spawn("spd-say", ["-C"], { stdio: "ignore" })
+          cancelDispatcher.on("error", () => {
+            // speech-dispatcher quizá no esté corriendo; nada que cancelar
+          })
+        } catch {
+          // speech-dispatcher quizá no esté corriendo; nada que cancelar
+        }
       }
     }
 
