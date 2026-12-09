@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { mkdirSync, unlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 
 // Nombre de archivo seguro y estable para un ID de mensaje.
 export function lockName(messageID: string): string {
@@ -45,4 +45,21 @@ export function messageKey(sessionID: string, message: ClaimableMessage): string
 export function isMessageTooOld(messageAt: number, maxAgeMs: number, now: number = Date.now(), checkAge: boolean = true): boolean {
   if (!checkAge) return false
   return Boolean(messageAt && now - messageAt > maxAgeMs)
+}
+
+// Poda candados por mensaje viejos. No borra otros archivos del directorio.
+export function pruneOldClaims(lockDir: string, maxAgeMs: number = 7 * 24 * 60 * 60_000, now: number = Date.now()): number {
+  let removed = 0
+  let entries
+  try { entries = readdirSync(lockDir, { withFileTypes: true }) } catch { return 0 }
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^[a-f0-9]{64}$/.test(entry.name)) continue
+    const path = `${lockDir}/${entry.name}`
+    try {
+      if (now - statSync(path).mtimeMs <= maxAgeMs) continue
+      unlinkSync(path)
+      removed++
+    } catch { /* otra instancia lo borró o no tenemos permiso */ }
+  }
+  return removed
 }

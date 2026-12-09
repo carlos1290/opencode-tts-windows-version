@@ -2,10 +2,12 @@
 // Motor principal: Piper TTS (neuronal local) con respaldo espeak-ng vía spd-say.
 import { Plugin } from "@opencode/plugin"
 import { clean, truncate, extract } from "./text.ts"
-import { claim as claimLock, release as releaseLock, messageKey, isMessageTooOld } from "./state.ts"
+import { claim as claimLock, release as releaseLock, messageKey, isMessageTooOld, pruneOldClaims } from "./state.ts"
 import { cleanOldWavs } from "./cleanup.ts"
 import { chunk } from "./chunk.ts"
 import { wavDurationSeconds } from "./wav.ts"
+import { rotateLogIfNeeded } from "./log-rotate.ts"
+import { espeakVoiceExists } from "./espeak-voice.ts"
 import { spawn, type ChildProcess } from "node:child_process"
 import { appendFileSync, existsSync, writeFileSync, mkdirSync, unlinkSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
@@ -19,6 +21,8 @@ const DEBUG_FILE = `${WORK_DIR}/tts-debug.log`
 const LOCK_DIR = `${WORK_DIR}/tts-spoken`
 const debug = (message: string) => {
   try {
+    mkdirSync(WORK_DIR, { recursive: true })
+    rotateLogIfNeeded(DEBUG_FILE)
     appendFileSync(DEBUG_FILE, `${new Date().toISOString()} ${message}\n`)
   } catch {
     // sin permiso de escritura; seguir sin depuración
@@ -35,6 +39,7 @@ export default Plugin.define({
         if (name.startsWith("tts-muted-")) unlinkSync(`${WORK_DIR}/${name}`)
       }
     } catch { /* no hay directorio o no hay flags viejos */ }
+    pruneOldClaims(LOCK_DIR)
     const options = (ctx.options ?? {}) as {
       engine?: string
       speed?: number
@@ -70,6 +75,14 @@ export default Plugin.define({
     if (engine === "piper" && !(existsSync(piperBin) && existsSync(piperVoice))) {
       debug(`piper o la voz no están en ${piperBin} / ${piperVoice}; uso espeak-ng`)
       engine = "espeak"
+    }
+
+    if (voiceName) {
+      const voiceOK = await espeakVoiceExists(voiceName, lang)
+      if (!voiceOK) {
+        debug(`voz espeak '${voiceName}' no encontrada; uso voz default`)
+        voiceName = undefined
+      }
     }
 
     const log = (...args: unknown[]) => {
