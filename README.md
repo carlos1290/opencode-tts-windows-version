@@ -22,6 +22,6 @@ TTS_PLUGIN_TARGET=/otra/carpeta ./scripts/install.sh
 ## Comandos
 
 - `/tts-on` — encender y repetir la última respuesta
-- `/tts-off` — apagar la voz
+- `/tts-off` — apagar la voz (persistente hasta `/tts-on`)
 - `/tts-stop` — cortar la lectura actual
-- `/tts-status` — estado (si está disponible)
+- `/tts-status` — estado, cola y última lectura

@@ -7,7 +7,7 @@ import { cleanOldWavs } from "./cleanup.ts"
 import { chunk } from "./chunk.ts"
 import { wavDurationSeconds } from "./wav.ts"
 import { spawn, type ChildProcess } from "node:child_process"
-import { appendFileSync, existsSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs"
+import { appendFileSync, existsSync, writeFileSync, mkdirSync, unlinkSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
 
 // No leer mensajes viejos (p. ej. historial sincronizado al abrir una sesión antigua)
@@ -30,6 +30,11 @@ export default Plugin.define({
   id: "tts",
   async setup(ctx: any) {
     cleanOldWavs(WORK_DIR)
+    try {
+      for (const name of readdirSync(WORK_DIR)) {
+        if (name.startsWith("tts-muted-")) unlinkSync(`${WORK_DIR}/${name}`)
+      }
+    } catch { /* no hay directorio o no hay flags viejos */ }
     const options = (ctx.options ?? {}) as {
       engine?: string
       speed?: number
@@ -388,9 +393,9 @@ export default Plugin.define({
 
     const lastSpoken = new Map<string, string>()
 
-    // Silencio con memoria: mientras exista el archivo, no se lee. El nombre
-    // incluye el PID del servicio, así que reiniciar opencode devuelve la voz.
-    const muteFlag = () => `${WORK_DIR}/tts-muted-${process.pid}`
+    // Silencio persistente: mientras exista el archivo, no se lee.
+    // Sobrevive reinicios; /tts-on lo borra. No lleva PID.
+    const muteFlag = () => `${WORK_DIR}/tts-muted`
     const isMuted = () => existsSync(muteFlag())
 
     async function speakLast(
@@ -469,7 +474,7 @@ export default Plugin.define({
       })
       editor.add({
         name: "tts-off",
-        description: "Apagar la voz hasta que la prendas o reinicies opencode",
+        description: "Apagar la voz hasta que la prendas",
         execute: async () => {
           cancel()
           try {
@@ -479,6 +484,32 @@ export default Plugin.define({
             // sin permiso de escritura; el silencio valdrá solo esta vez
           }
           log("voz apagada (/tts-on para encender)")
+        },
+      })
+      editor.add({
+        name: "tts-status",
+        description: "Ver estado de la voz, cola y última lectura",
+        execute: async () => {
+          const current = currentRequest
+            ? {
+                sessionID: currentRequest.sessionID,
+                chunksPlayed: currentRequest.chunksPlayed,
+                chunksTotal: currentRequest.chunks.length,
+                totalDurationSec: Math.round(currentRequest.totalDurationSec),
+                elapsedMs: Date.now() - currentRequest.startedAt,
+                firstAudioMs: currentRequest.firstAudioAt ? currentRequest.firstAudioAt - currentRequest.startedAt : -1,
+              }
+            : null
+          const status = {
+            muted: isMuted(),
+            engine,
+            speed,
+            maxMinutes,
+            current,
+            queued: speechQueue.length,
+            lastSpeechStats,
+          }
+          log(`estado ${JSON.stringify(status)}`)
         },
       })
       editor.add({
