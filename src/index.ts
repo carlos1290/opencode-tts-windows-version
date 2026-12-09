@@ -84,58 +84,158 @@ export default Plugin.define({
       }
     }
 
-    // Respaldo: espeak-ng con spd-say.
-    function speakEspeak(text: string) {
+    function removeFile(path: string): void {
+      try {
+        unlinkSync(path)
+      } catch {
+        // ya no existe
+      }
+    }
+
+    // Respaldo: espeak-ng con spd-say. Devuelve si el proceso se inició/completó sin error.
+    function speakEspeak(text: string): Promise<boolean> {
       const args = ["-o", module, "-l", lang, "-y", voice]
       if (rate !== 0) args.push("-r", String(rate))
       args.push(text)
-      espeakProc = spawn("spd-say", args, { stdio: "ignore" })
-      espeakProc.on("error", (error) => debug(`spd-say: ${error.message}`))
       log(`hablando con espeak-ng (${text.length} caracteres)`)
+      return new Promise((resolve) => {
+        let settled = false
+        const finish = (ok: boolean) => {
+          if (settled) return
+          settled = true
+          if (espeakProc === proc) espeakProc = undefined
+          resolve(ok)
+        }
+        let proc: ChildProcess
+        try {
+          proc = spawn("spd-say", args, { stdio: "ignore" })
+        } catch (error: any) {
+          debug(`spd-say no disponible (${error?.message ?? error})`)
+          resolve(false)
+          return
+        }
+        espeakProc = proc
+        proc.on("error", (error) => {
+          debug(`spd-say: ${error.message}`)
+          finish(false)
+        })
+        proc.on("close", (code, signal) => {
+          if (signal) return finish(true) // cancelado a propósito; no es fallo del mensaje
+          if (code !== 0) debug(`spd-say falló (código ${code})`)
+          finish(code === 0)
+        })
+      })
     }
 
     // Motor principal: Piper sintetiza a WAV y paplay reproduce.
-    function say(text: string) {
+    // Devuelve true si se reprodujo (o reprodujo el respaldo), false si falló todo,
+    // y true si fue cancelado explícitamente para no volver a leer por error.
+    function say(text: string): Promise<boolean> {
       cancel()
-      if (engine !== "piper") {
-        speakEspeak(text)
-        return
+      if (engine !== "piper") return speakEspeak(text)
+
+      try {
+        mkdirSync(WORK_DIR, { recursive: true })
+      } catch {
+        // Piper igual probará; si no puede escribir, caerá al respaldo
       }
+
       const wav = `${WORK_DIR}/tts-${++utterance}.wav`
-      const child = spawn(
-        piperBin,
-        ["-m", piperVoice, "--length_scale", String(lengthScale), "--sentence_silence", "0.15", "-f", wav, "-q"],
-        { stdio: ["pipe", "ignore", "ignore"] },
-      )
-      piperProc = child
-      child.stdin.write(text)
-      child.stdin.end()
-      child.on("error", (error) => {
-        debug(`piper no disponible (${error.message}); uso espeak-ng`)
-        speakEspeak(text)
-      })
-      child.on("exit", (code, signal) => {
-        if (signal) return // cancelado a propósito; no hablar
-        if (code !== 0) {
-          debug(`piper falló (código ${code}); uso espeak-ng`)
-          speakEspeak(text)
+      return new Promise((resolve) => {
+        let piperFinished = false
+        let finished = false
+        const finish = (ok: boolean) => {
+          if (finished) return
+          finished = true
+          resolve(ok)
+        }
+        const speakFallback = async (reason: string) => {
+          debug(`${reason}; uso espeak-ng`)
+          finish(await speakEspeak(text))
+        }
+
+        let child: ChildProcess
+        try {
+          child = spawn(
+            piperBin,
+            ["-m", piperVoice, "--length_scale", String(lengthScale), "--sentence_silence", "0.15", "-f", wav, "-q"],
+            { stdio: ["pipe", "ignore", "ignore"] },
+          )
+        } catch (error: any) {
+          debug(`piper no disponible (${error?.message ?? error}); uso espeak-ng`)
+          void speakFallback("piper no disponible").catch(() => finish(false))
           return
         }
-        const player = spawn("paplay", [wav], { stdio: "ignore" })
-        playerProc = player
-        player.on("error", (error) => {
-          debug(`paplay no disponible (${error.message}); uso espeak-ng`)
-          speakEspeak(text)
+        piperProc = child
+        child.stdin?.on("error", (error) => debug(`stdin de piper: ${error.message}`))
+        try {
+          child.stdin?.write(text)
+          child.stdin?.end()
+        } catch (error: any) {
+          debug(`no se pudo enviar texto a piper: ${error?.message ?? error}`)
+          // el cierre/error del proceso disparará el respaldo si corresponde
+        }
+        child.on("error", (error) => {
+          if (piperFinished) return
+          piperFinished = true
+          if (piperProc === child) piperProc = undefined
+          removeFile(wav)
+          if (finished) return
+          debug(`piper no disponible (${error.message}); uso espeak-ng`)
+          void speakFallback("piper no disponible").catch(() => finish(false))
         })
-        player.on("exit", () => {
-          try {
-            unlinkSync(wav)
-          } catch {
-            // ya no existe
+        child.on("close", (code, signal) => {
+          if (piperFinished) return
+          piperFinished = true
+          if (piperProc === child) piperProc = undefined
+          if (signal) { // cancelado a propósito; no hablar
+            removeFile(wav)
+            return finish(true)
           }
+          if (code !== 0) {
+            removeFile(wav)
+            void speakFallback(`piper falló (código ${code})`).catch(() => finish(false))
+            return
+          }
+
+          let player: ChildProcess
+          try {
+            player = spawn("paplay", [wav], { stdio: ["ignore", "ignore", "pipe"] })
+          } catch (error: any) {
+            removeFile(wav)
+            debug(`paplay no disponible (${error?.message ?? error}); uso espeak-ng`)
+            void speakFallback("paplay no disponible").catch(() => finish(false))
+            return
+          }
+          playerProc = player
+          let stderr = ""
+          player.stderr?.on("data", (chunk) => {
+            if (stderr.length < 2000) stderr += String(chunk).slice(0, 2000 - stderr.length)
+          })
+          let playerFinished = false
+          player.on("error", (error) => {
+            if (playerFinished) return
+            playerFinished = true
+            if (playerProc === player) playerProc = undefined
+            removeFile(wav)
+            if (finished) return
+            debug(`paplay no disponible (${error.message}); uso espeak-ng`)
+            void speakFallback("paplay no disponible").catch(() => finish(false))
+          })
+          player.on("close", (pCode, pSignal) => {
+            if (playerFinished) return
+            playerFinished = true
+            if (playerProc === player) playerProc = undefined
+            removeFile(wav)
+            if (pSignal) return finish(true) // cancelado a propósito
+            if (pCode === 0) return finish(true)
+            const detail = stderr.trim() || `código ${pCode}`
+            debug(`paplay falló (${detail}); uso espeak-ng`)
+            void speakFallback("paplay falló").catch(() => finish(false))
+          })
         })
+        log(`hablando con piper (${text.length} caracteres, velocidad x${speed})`)
       })
-      log(`hablando con piper (${text.length} caracteres, velocidad x${speed})`)
     }
 
     const lastSpoken = new Map<string, string>()
@@ -171,11 +271,17 @@ export default Plugin.define({
             return
           }
           lastSpoken.set(sessionID, key)
+          let played = false
           try {
-            await say(spoken)
+            played = await say(spoken)
           } catch (error) {
+            if (lastSpoken.get(sessionID) === key) lastSpoken.delete(sessionID)
             if (acquired) releaseLock(LOCK_DIR, key)
             throw error
+          }
+          if (!played) {
+            if (lastSpoken.get(sessionID) === key) lastSpoken.delete(sessionID)
+            if (acquired) releaseLock(LOCK_DIR, key) // no pudo reproducirse: no queda “quemada”
           }
           return
         }
