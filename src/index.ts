@@ -50,6 +50,7 @@ export default Plugin.define({
       module?: string
       rate?: number
       maxMinutes?: number
+      announceCode?: boolean
       limit?: number
     }
     const limit = options.limit ?? 0 // 0 = sin límite: leer la respuesta completa
@@ -63,6 +64,7 @@ export default Plugin.define({
     const requestedMaxMinutes = Number(options.maxMinutes ?? 30)
     const maxMinutes = Math.max(25, Number.isFinite(requestedMaxMinutes) ? requestedMaxMinutes : 30)
     const maxSpeechSeconds = maxMinutes * 60
+    const announceCode = options.announceCode ?? true
 
     // --- Motor de respaldo: espeak-ng vía spd-say ---------------------------
     const lang = options.lang ?? "es"
@@ -431,7 +433,7 @@ export default Plugin.define({
             acquired = claimLock(LOCK_DIR, key) // otra instancia la habló
             if (!acquired) return
           }
-          const spoken = truncate(clean(`${opts?.prefix ? opts.prefix + " " : ""}${message.text}`), limit)
+          const spoken = truncate(clean(`${opts?.prefix ? opts.prefix + " " : ""}${message.text}`, { announceCode }), limit)
           if (!spoken) {
             if (acquired) releaseLock(LOCK_DIR, key) // no quedó nada para hablar
             return

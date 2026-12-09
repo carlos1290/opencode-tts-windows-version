@@ -41,3 +41,18 @@ test("extract only accepts assistant messages and joins text parts", () => {
   assert.deepEqual(extract(message), { id: "m1", text: "hola\nchau", at: 200 })
   assert.equal(extract({ type: "user", content: [{ type: "text", text: "x" }] }), undefined)
 })
+
+
+test("clean reads currency and common symbols", () => {
+  const spoken = clean("Costo $100, $1.500, US$50, €20. Tengo 50%, a&b, x+1, a=b, a<b, a>b.")
+  assert.match(spoken, /100 pesos/)
+  assert.match(spoken, /1\.500 pesos/)
+  assert.match(spoken, /50 dólares/)
+  assert.match(spoken, /20 euros/)
+  assert.match(spoken, /50 por ciento/)
+  assert.match(spoken, /a y b/)
+  assert.match(spoken, /x más 1/)
+  assert.match(spoken, /a igual a b/)
+  assert.match(spoken, /a menor que b/)
+  assert.match(spoken, /a mayor que b/)
+})

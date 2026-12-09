@@ -1,19 +1,86 @@
 // --- Limpieza del texto para que sea agradable de escuchar ---------------
 
-export function clean(raw: string): string {
-  return raw
-    .replace(/```[\s\S]*?(```|$)/g, " ") // bloques de código
+export function clean(raw: string, opts: { announceCode?: boolean } = {}): string {
+  const codePlaceholder = opts.announceCode ? " Bloque de código omitido. " : " "
+  let text = raw
+    .replace(/```[\s\S]*?(```|$)/g, codePlaceholder) // bloques de código
     .replace(/`[^`\n]*`/g, " ") // código en línea
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ") // imágenes markdown
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1") // enlaces: dejar solo el texto
     .replace(/https?:\/\/\S+/g, " ") // URLs sueltas
-    .replace(/(^|[\s(])((?:\/|~\/|\.{1,2}\/)?[\w.@+-]+(?:\/[\w.@+-]+)+)/g, "$1 ") // rutas de archivo
+
+  text = markdownTablesToSpeech(text)
+
+  return text
+    .replace(/^\s*>\s?/gm, "") // citas
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s+(.+)$/gm, (_match, content: string) => {
+      return `${content}${/[.!?…:;]$/.test(content.trim()) ? "" : "."}`
+    })
+    .replace(/(^|[\s(])((?:\/|~\/|\.{1,2}\/|[\w.@+-]+\/)?[\w.@+-]+(?:\/[\w.@+-]+)+)/g, replacePathWithName)
+    // Moneda antes de símbolos genéricos.
+    .replace(/\b(?:US\$|U\$S|USD)\s*(\d(?:[\d.]*\d)?(?:,\d+)?)/gi, "$1 dólares")
+    .replace(/\b(?:AR\$|ARS)\s*(\d(?:[\d.]*\d)?(?:,\d+)?)/gi, "$1 pesos")
+    .replace(/\$\s*(\d(?:[\d.]*\d)?(?:,\d+)?)/g, "$1 pesos")
+    .replace(/(\d(?:[\d.]*\d)?(?:,\d+)?)\s*\$/g, "$1 pesos")
+    .replace(/€\s*(\d(?:[\d.]*\d)?(?:,\d+)?)/g, "$1 euros")
+    .replace(/(\d(?:[\d.]*\d)?(?:,\d+)?)\s*€/g, "$1 euros")
+    .replace(/(\d[\d.,]*)\s*%/g, "$1 por ciento")
+    .replace(/%/g, " por ciento")
+    .replace(/\s*&\s*/g, " y ")
+    .replace(/\s*\+\s*/g, " más ")
+    .replace(/\s*=\s*/g, " igual a ")
+    .replace(/\s*<\s*/g, " menor que ")
+    .replace(/\s*>\s*/g, " mayor que ")
     .replace(/[→⇒]/g, " hacia ")
     .replace(/[^\p{L}\p{N}\p{P}\p{Zs}]/gu, " ") // emojis, símbolos, arrows
-    .replace(/[#>*_~|]+/g, " ") // markdown restante
+    .replace(/[#*_~|]+/g, " ") // markdown restante
     .replace(/\s+/g, " ")
     .trim()
-    .replace(/^[-–—]+/, "") // que no empiece con un guion
+    .replace(/^[-–—]+\s*/, "") // que no empiece con un guion
+}
+
+function replacePathWithName(match: string, prefix: string, path: string): string {
+  const parts = String(path).split("/").filter(Boolean)
+  const name = parts.pop() ?? String(path)
+  return `${prefix}${name}`
+}
+
+function cells(line: string): string[] {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim())
+}
+
+function isSeparator(line: string): boolean {
+  const parts = cells(line)
+  return parts.length > 0 && parts.every((cell) => cell === "" || /^:?-{3,}:?$/.test(cell))
+}
+
+function markdownTablesToSpeech(raw: string): string {
+  const lines = raw.split(/\n/)
+  const out: string[] = []
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    if (!line.includes("|")) { out.push(line); i++; continue }
+    let j = i
+    const group: string[] = []
+    while (j < lines.length && lines[j].includes("|")) { group.push(lines[j]); j++ }
+    if (group.length >= 2 && isSeparator(group[1])) {
+      const headers = cells(group[0])
+      const body = group.slice(2).filter((row) => !isSeparator(row))
+      const rows = body.map((row, index) => {
+        const values = cells(row)
+        const labeled = values.map((value, column) => headers[column] ? `${headers[column]}: ${value}` : value).filter(Boolean)
+        return `Fila ${index + 1}: ${labeled.join("; ")}.`
+      })
+      out.push(...(rows.length ? rows : [cells(group[0]).filter(Boolean).join(", ")]))
+    } else if (group.length >= 1 && group.some(isSeparator)) {
+      out.push(...group.filter((row) => !isSeparator(row)).map((row) => cells(row).filter(Boolean).join(", ")))
+    } else {
+      out.push(...group.map((row) => cells(row).filter(Boolean).join(", ")))
+    }
+    i = j
+  }
+  return out.join("\n")
 }
 
 // Recorta al límite configurado (0 = sin límite), cortando en un espacio si es posible.
