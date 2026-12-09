@@ -2,6 +2,7 @@
 // Motor principal: Piper TTS (neuronal local) con respaldo espeak-ng vía spd-say.
 import { Plugin } from "@opencode/plugin"
 import { clean, truncate, extract } from "./text.ts"
+import { claim as claimLock, release as releaseLock, messageKey } from "./state.ts"
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { appendFileSync, existsSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
@@ -139,18 +140,6 @@ export default Plugin.define({
 
     const lastSpoken = new Map<string, string>()
 
-    // Deduplicación entre las varias instancias del plugin (una por ubicación):
-    // la primera que crea el candado por mensaje gana y solo ella habla.
-    function claim(messageID: string): boolean {
-      try {
-        mkdirSync(LOCK_DIR, { recursive: true })
-        writeFileSync(`${LOCK_DIR}/${messageID}`, "", { flag: "wx" })
-        return true
-      } catch {
-        return false // ya existe: otra instancia (o un evento repetido) lo habló
-      }
-    }
-
     // Silencio con memoria: mientras exista el archivo, no se lee. El nombre
     // incluye el PID del servicio, así que reiniciar opencode devuelve la voz.
     const muteFlag = () => `${WORK_DIR}/tts-muted-${process.pid}`
@@ -168,16 +157,30 @@ export default Plugin.define({
         for (let i = list.length - 1; i >= 0; i--) {
           const message = extract(list[i])
           if (!message?.text) continue
-          if (!force && lastSpoken.get(sessionID) === message.id) return // ya leída aquí
+          const key = messageKey(sessionID, message)
+          if (!force && lastSpoken.get(sessionID) === key) return // ya leída aquí
           if (!force && message.at && Date.now() - message.at > MAX_AGE_MS) return // muy vieja
-          if (!force && !claim(message.id!)) return // otra instancia la habló
-          lastSpoken.set(sessionID, message.id!)
+          let acquired = false
+          if (!force) {
+            acquired = claimLock(LOCK_DIR, key) // otra instancia la habló
+            if (!acquired) return
+          }
           const spoken = truncate(clean(`${opts?.prefix ? opts.prefix + " " : ""}${message.text}`), limit)
-          if (spoken) say(spoken)
+          if (!spoken) {
+            if (acquired) releaseLock(LOCK_DIR, key) // no quedó nada para hablar
+            return
+          }
+          lastSpoken.set(sessionID, key)
+          try {
+            await say(spoken)
+          } catch (error) {
+            if (acquired) releaseLock(LOCK_DIR, key)
+            throw error
+          }
           return
         }
         // Sin respuesta que repetir (sesión vacía): al menos confirma el encendido.
-        if (force && opts?.prefix) say(opts.prefix)
+        if (force && opts?.prefix) await say(opts.prefix)
       } catch (error: any) {
         log("error:", error?.message ?? error)
       }
