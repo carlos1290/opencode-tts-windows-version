@@ -408,6 +408,10 @@ export default Plugin.define({
     }
 
     const lastSpoken = new Map<string, string>()
+    // session.idle suele seguir a session.execution.succeeded. Si el primero ya
+    // revisó la sesión, evita bajar todo el historial otra vez. No hay límite
+    // "último mensaje" expuesto por la API session.context verificada.
+    const successfulSessions = new Set<string>()
 
     // Silencio persistente: mientras exista el archivo, no se lee.
     // Sobrevive reinicios; /tts-on lo borra. No lleva PID.
@@ -473,7 +477,9 @@ export default Plugin.define({
           const data = (event as any)?.data ?? {}
           const sessionID = data?.sessionID ?? properties?.sessionID
           if (typeof sessionID === "string" && sessionID) {
+            if (type === "session.idle" && successfulSessions.delete(sessionID)) continue
             await speakLast(sessionID, { live: true })
+            if (type === "session.execution.succeeded") successfulSessions.add(sessionID)
           }
         }
       } catch (error: any) {
