@@ -1,6 +1,7 @@
 // Plugin de OpenCode: lee en voz alta cada respuesta del asistente.
 // Motor principal: Piper TTS (neuronal local) con respaldo espeak-ng vía spd-say.
 import { Plugin } from "@opencode/plugin"
+import { clean, truncate, extract } from "./text.ts"
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { appendFileSync, existsSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
@@ -9,7 +10,7 @@ import { homedir } from "node:os"
 const MAX_AGE_MS = 2 * 60_000
 
 // Depuración y archivos de trabajo
-const WORK_DIR = "/tmp/opencode"
+const WORK_DIR = process.env.TTS_WORK_DIR ?? "/tmp/opencode"
 const DEBUG_FILE = `${WORK_DIR}/tts-debug.log`
 const LOCK_DIR = `${WORK_DIR}/tts-spoken`
 const debug = (message: string) => {
@@ -22,7 +23,7 @@ const debug = (message: string) => {
 
 export default Plugin.define({
   id: "tts",
-  async setup(ctx) {
+  async setup(ctx: any) {
     const options = (ctx.options ?? {}) as {
       engine?: string
       speed?: number
@@ -136,48 +137,6 @@ export default Plugin.define({
       log(`hablando con piper (${text.length} caracteres, velocidad x${speed})`)
     }
 
-    // --- Limpieza del texto para que sea agradable de escuchar ------------
-    function clean(raw: string): string {
-      return raw
-        .replace(/```[\s\S]*?(```|$)/g, " ") // bloques de código
-        .replace(/`[^`\n]*`/g, " ") // código en línea
-        .replace(/!\[[^\]]*\]\([^)]*\)/g, " ") // imágenes markdown
-        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1") // enlaces: dejar solo el texto
-        .replace(/https?:\/\/\S+/g, " ") // URLs sueltas
-        .replace(/(^|[\s(])((?:\/|~\/|\.{1,2}\/)?[\w.@+-]+(?:\/[\w.@+-]+)+)/g, "$1 ") // rutas de archivo
-        .replace(/[→⇒]/g, " hacia ")
-        .replace(/[^\p{L}\p{N}\p{P}\p{Zs}]/gu, " ") // emojis, símbolos, arrows
-        .replace(/[#>*_~|]+/g, " ") // markdown restante
-        .replace(/\s+/g, " ")
-        .trim()
-        .replace(/^[-–—]+/, "") // que no empiece con un guion
-    }
-
-    // Recorta al límite configurado (0 = sin límite), cortando en un espacio si es posible.
-    function truncate(text: string): string {
-      if (limit <= 0 || text.length <= limit) return text
-      const cut = text.slice(0, limit)
-      const space = cut.lastIndexOf(" ")
-      const part = space > limit * 0.6 ? cut.slice(0, space) : cut
-      return part.replace(/[,;:.]+$/, "") + "."
-    }
-
-    // --- Detección de la última respuesta del asistente -------------------
-    function extract(entry: any): { id?: string; text: string; at: number } | undefined {
-      const info = entry?.info ?? entry
-      const kind = info?.role ?? info?.type ?? entry?.role ?? entry?.type
-      if (kind !== "assistant") return undefined
-      const parts = info?.parts ?? info?.content ?? []
-      const text = (Array.isArray(parts) ? parts : [])
-        .filter((part: any) => part?.type === "text")
-        .map((part: any) => part?.text ?? "")
-        .join("\n")
-        .trim()
-      const time = info?.time ?? entry?.time ?? {}
-      const at = Number(time.completed ?? time.streamed ?? time.created ?? 0)
-      return { id: info?.id ?? entry?.id, text, at }
-    }
-
     const lastSpoken = new Map<string, string>()
 
     // Deduplicación entre las varias instancias del plugin (una por ubicación):
@@ -213,7 +172,7 @@ export default Plugin.define({
           if (!force && message.at && Date.now() - message.at > MAX_AGE_MS) return // muy vieja
           if (!force && !claim(message.id!)) return // otra instancia la habló
           lastSpoken.set(sessionID, message.id!)
-          const spoken = truncate(clean(`${opts?.prefix ? opts.prefix + " " : ""}${message.text}`))
+          const spoken = truncate(clean(`${opts?.prefix ? opts.prefix + " " : ""}${message.text}`), limit)
           if (spoken) say(spoken)
           return
         }
@@ -245,7 +204,7 @@ export default Plugin.define({
     })()
 
     // --- Comandos ----------------------------------------------------------
-    await ctx.command.transform((editor) => {
+    await ctx.command.transform((editor: any) => {
       editor.add({
         name: "tts-stop",
         description: "Silenciar la lectura en voz alta",
