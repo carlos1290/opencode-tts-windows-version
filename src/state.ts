@@ -39,3 +39,10 @@ export function messageKey(sessionID: string, message: ClaimableMessage): string
   const hash = createHash("sha256").update(message.text).digest("hex").slice(0, 16)
   return `${sessionID}-${at}-${hash}`
 }
+
+
+// Filtro de edad opcional: no aplica a eventos en vivo ni a forzar lectura.
+export function isMessageTooOld(messageAt: number, maxAgeMs: number, now: number = Date.now(), checkAge: boolean = true): boolean {
+  if (!checkAge) return false
+  return Boolean(messageAt && now - messageAt > maxAgeMs)
+}

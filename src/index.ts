@@ -2,7 +2,7 @@
 // Motor principal: Piper TTS (neuronal local) con respaldo espeak-ng vía spd-say.
 import { Plugin } from "@opencode/plugin"
 import { clean, truncate, extract } from "./text.ts"
-import { claim as claimLock, release as releaseLock, messageKey } from "./state.ts"
+import { claim as claimLock, release as releaseLock, messageKey, isMessageTooOld } from "./state.ts"
 import { cleanOldWavs } from "./cleanup.ts"
 import { spawn, type ChildProcess } from "node:child_process"
 import { appendFileSync, existsSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs"
@@ -258,7 +258,7 @@ export default Plugin.define({
 
     async function speakLast(
       sessionID: string,
-      opts?: { force?: boolean; prefix?: string },
+      opts?: { force?: boolean; prefix?: string; live?: boolean },
     ) {
       const force = opts?.force === true
       if (!force && isMuted()) return // voz apagada: no leer (ni acumular)
@@ -270,7 +270,7 @@ export default Plugin.define({
           if (!message?.text) continue
           const key = messageKey(sessionID, message)
           if (!force && lastSpoken.get(sessionID) === key) return // ya leída aquí
-          if (!force && message.at && Date.now() - message.at > MAX_AGE_MS) return // muy vieja
+          if (isMessageTooOld(message.at, MAX_AGE_MS, Date.now(), !force && !opts?.live)) return // muy vieja
           let acquired = false
           if (!force) {
             acquired = claimLock(LOCK_DIR, key) // otra instancia la habló
@@ -315,7 +315,7 @@ export default Plugin.define({
           const data = (event as any)?.data ?? {}
           const sessionID = data?.sessionID ?? properties?.sessionID
           if (typeof sessionID === "string" && sessionID) {
-            await speakLast(sessionID)
+            await speakLast(sessionID, { live: true })
           }
         }
       } catch (error: any) {

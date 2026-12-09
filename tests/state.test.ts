@@ -37,3 +37,13 @@ test("messageKey uses id when present and a stable fallback when not", () => {
   assert.equal(a, b)
   assert.notEqual(a, c)
 })
+
+test("isMessageTooOld skips old messages only when age checks are enabled", async () => {
+  const { isMessageTooOld } = await import("../src/state.ts")
+  const now = 1_000_000
+  assert.equal(isMessageTooOld(1, 500, now, true), true)
+  assert.equal(isMessageTooOld(1, 500, now, false), false) // eventos en vivo
+  assert.equal(isMessageTooOld(1, 500, now, true), true)
+  assert.equal(isMessageTooOld(0, 500, now, true), false)
+  assert.equal(isMessageTooOld(now - 100, 500, now, true), false)
+})
