@@ -1,6 +1,20 @@
 # Changelog
 
-## v1.0.0 (pendiente cierre)
+## v1.1.0 — reparación de voces simultáneas, inglés e intermedios
+
+- **Una sola voz**: lock global `tts-audio.lock` con heartbeat; serializa todas las instancias del plugin. Claims atómicos siguen evitando doble lectura del mismo mensaje.
+- **Solo respuesta final**: `finalOnly` default true; descarta `finish: tool-calls`, mensajes con tools sin finish y mensajes todavía en streaming. No retrocede a una respuesta final vieja.
+- **Sesión activa**: `/tts-on` fija la sesión; la lectura automática solo atiende esa sesión. `sessionFilter: "*"` permite todas; `sessionFilter: "<id>"` fija una.
+- **Idioma**: `languageFilter: "es"` default; heurística conservadora descarta inglés claro. No traduce. `"any"` permite todo.
+- **Stop real**: marcador de cancelación compartido + chequeo por fragmento antes de sintetizar y antes de reproducir; `/tts-stop` y `/tts-off` cortan otras instancias.
+- **PID seguros**: registro de procesos Piper/Paplay/spd-say con validación por `/proc/<pid>/cmdline`; no mata PIDs reciclados ni procesos ajenos.
+- **Mute**: `/tts-off` persiste; `/tts-on` limpia mute y sesión. Al descargar el plugin no se escribe cancelación compartida.
+- **Logs**: instancia/PID/sesión en cada lectura; estado con `audioLease`, `sessionFilter`, `cancel` y `languageFilter`.
+- **Tests**: 48 tests (nuevos: control, audio-lock, process-registry, language, finalOnly/extractLastAssistant).
+- **Limpieza**: se eliminó el fallback roto cuando Piper fallaba en el primer fragmento (ahora usa espeak-ng para el resto).
+- Versión `1.1.0`.
+
+## v1.0.0 (cerrado)
 
 ### Fase 0
 - Import baseline del plugin actual.
