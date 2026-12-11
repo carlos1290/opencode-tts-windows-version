@@ -3,6 +3,11 @@
 export function clean(raw: string, opts: { announceCode?: boolean } = {}): string {
   const codePlaceholder = opts.announceCode ? " Bloque de código omitido. " : " "
   let text = raw
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, " ")
+    .replace(/<reasoning\b[^>]*>[\s\S]*?<\/reasoning>/gi, " ")
+    .replace(/<analysis\b[^>]*>[\s\S]*?<\/analysis>/gi, " ")
+    .replace(/<tool_call\b[^>]*>[\s\S]*?<\/tool_call>/gi, " ")
+    .replace(/<tool_result\b[^>]*>[\s\S]*?<\/tool_result>/gi, " ")
     .replace(/```[\s\S]*?(```|$)/g, codePlaceholder) // bloques de código
     .replace(/`[^`\n]*`/g, " ") // código en línea
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ") // imágenes markdown
@@ -94,18 +99,46 @@ export function truncate(text: string, limit: number = 0): string {
 
 // --- Detección de la última respuesta del asistente -------------------
 export interface ExtractedMessage { id?: string; text: string; at: number }
+export interface ExtractOptions { finalOnly?: boolean }
 
-export function extract(entry: any): ExtractedMessage | undefined {
+function messageKind(entry: any): string | undefined {
   const info = entry?.info ?? entry
-  const kind = info?.role ?? info?.type ?? entry?.role ?? entry?.type
-  if (kind !== "assistant") return undefined
+  return info?.role ?? info?.type ?? entry?.role ?? entry?.type
+}
+
+export function extract(entry: any, opts: ExtractOptions = {}): ExtractedMessage | undefined {
+  const info = entry?.info ?? entry
+  if (messageKind(entry) !== "assistant") return undefined
   const parts = info?.parts ?? info?.content ?? []
-  const text = (Array.isArray(parts) ? parts : [])
+  const list = Array.isArray(parts) ? parts : []
+  const time = info?.time ?? entry?.time ?? {}
+  const at = Number(time.completed ?? time.streamed ?? time.created ?? 0)
+  if (opts.finalOnly) {
+    const finish = String(info?.finish ?? entry?.finish ?? "").toLowerCase()
+    const hasTool = list.some((part: any) => {
+      const type = String(part?.type ?? "").toLowerCase()
+      return type === "tool" || type === "tool-call" || type === "tool_call" || type === "tool-result" || type === "tool_result"
+    })
+    if (finish === "tool-calls" || finish === "tool_calls") return undefined
+    if (!finish && hasTool) return undefined
+    if (!finish && !Number(time.completed ?? 0)) return undefined // todavía en streaming
+  }
+  const text = list
     .filter((part: any) => part?.type === "text")
     .map((part: any) => part?.text ?? "")
     .join("\n")
     .trim()
-  const time = info?.time ?? entry?.time ?? {}
-  const at = Number(time.completed ?? time.streamed ?? time.created ?? 0)
   return { id: info?.id ?? entry?.id, text, at }
+}
+
+// La respuesta más nueva del asistente manda. Si es intermedia, vacía o no
+// tiene texto, no se retrocede a una respuesta final vieja por accidente.
+export function extractLastAssistant(list: any[], opts: ExtractOptions = {}): ExtractedMessage | undefined {
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (messageKind(list[i]) !== "assistant") continue
+    const message = extract(list[i], opts)
+    if (!message || !message.text) return undefined
+    return message
+  }
+  return undefined
 }
