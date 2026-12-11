@@ -1,7 +1,7 @@
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 
 const LOCK_FILE = "tts-audio.lock"
-const STALE_MS = 15_000
+const STALE_MS = 30_000
 
 export interface AudioLease {
   owner: string
@@ -13,6 +13,111 @@ export interface AudioLease {
 
 export function audioLockPath(workDir: string): string {
   return `${workDir}/${LOCK_FILE}`
+}
+
+function temporaryPath(path: string): string {
+  return `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+}
+
+function removeFile(path: string): void {
+  try {
+    unlinkSync(path)
+  } catch {
+    // ya no existe
+  }
+}
+
+// Publica el contenido de forma atómica y exclusiva. El hard link falla con
+// EEXIST si el lock ya existe, sin dejar una ventana de archivo a medio escribir.
+function publishExclusive(path: string, content: string): "ok" | "exists" | "error" {
+  const temp = temporaryPath(path)
+  try {
+    writeFileSync(temp, content)
+  } catch {
+    return "error"
+  }
+  try {
+    linkSync(temp, path)
+    return "ok"
+  } catch (error: any) {
+    if (error?.code === "EEXIST") return "exists"
+    // Fallback para sistemas de archivos sin hard links.
+    try {
+      writeFileSync(path, content, { flag: "wx" })
+      return "ok"
+    } catch (fallbackError: any) {
+      return fallbackError?.code === "EEXIST" ? "exists" : "error"
+    }
+  } finally {
+    removeFile(temp)
+  }
+}
+
+function replaceAtomic(path: string, content: string): boolean {
+  const temp = temporaryPath(path)
+  try {
+    writeFileSync(temp, content)
+    renameSync(temp, path)
+    return true
+  } catch {
+    removeFile(temp)
+    return false
+  }
+}
+
+function recoveryPath(path: string): string {
+  return `${path}.recover`
+}
+
+function clearStaleRecovery(path: string, now: number = Date.now()): void {
+  try {
+    if (now - statSync(path).mtimeMs > 5_000) rmdirSync(path)
+  } catch {
+    // no existe o no se pudo limpiar
+  }
+}
+
+// Mutex corto para serializar todas las mutaciones del lock (tomar, renovar,
+// liberar, recuperar). Si otra instancia lo tiene, reintentamos unos ms.
+function acquireGuard(path: string, now: number = Date.now(), timeoutMs: number = 20): boolean {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      mkdirSync(path)
+      return true
+    } catch (error: any) {
+      if (error?.code !== "EEXIST") return false
+      clearStaleRecovery(path, now)
+      if (!existsSync(path)) continue
+      if (Date.now() >= deadline) return false
+      const spinUntil = Date.now() + 1
+      while (Date.now() < spinUntil) {
+        // espera corta sin ceder el event loop
+      }
+    }
+  }
+}
+
+function releaseGuard(path: string): void {
+  try {
+    rmdirSync(path)
+  } catch {
+    // ya se limpió
+  }
+}
+
+// Se llama con el guardián tomado. Relee el lock y solo borra si sigue siendo
+// exactamente el lock vencido que vimos, no uno nuevo de otra instancia.
+function recoverStaleLock(workDir: string, path: string, expected: AudioLease, now: number): boolean {
+  const current = readAudioLease(workDir)
+  if (!current || !leaseIsStale(current, now)) return false
+  if (current.owner !== expected.owner || current.requestID !== expected.requestID) return false
+  try {
+    unlinkSync(path)
+  } catch {
+    // otra instancia lo liberó primero
+  }
+  return true
 }
 
 export function readAudioLease(workDir: string): AudioLease | undefined {
@@ -37,14 +142,16 @@ export function readAudioLease(workDir: string): AudioLease | undefined {
 
 export function leaseIsStale(lease: AudioLease | undefined, now: number = Date.now(), staleMs: number = STALE_MS): boolean {
   if (!lease) return true
-  if (now - lease.heartbeat > staleMs) return true
-  if (lease.pid === process.pid) return false
-  try {
-    process.kill(lease.pid, 0)
-    return false
-  } catch (error: any) {
-    return error?.code !== "EPERM"
+  if (lease.pid !== process.pid) {
+    try {
+      process.kill(lease.pid, 0)
+    } catch (error: any) {
+      // ESRCH: el proceso murió; se puede recuperar ya.
+      if (error?.code === "ESRCH") return true
+      // EPERM u otro error: asumimos que sigue vivo y esperamos heartbeat.
+    }
   }
+  return now - lease.heartbeat > staleMs
 }
 
 // Intenta tomar el lock compartido entre todas las instancias del plugin.
@@ -68,48 +175,57 @@ export function tryAcquireAudioLease(
     heartbeat: now,
   }
   const path = audioLockPath(workDir)
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      writeFileSync(path, JSON.stringify(lease), { flag: "wx" })
-      return lease
-    } catch (error: any) {
-      if (error?.code !== "EEXIST") return undefined
+  const guard = recoveryPath(path)
+  if (!acquireGuard(guard, now, 50)) return undefined
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const published = publishExclusive(path, JSON.stringify(lease))
+      if (published === "ok") return lease
+      if (published === "error") return undefined
       const current = readAudioLease(workDir)
-      if (!current || leaseIsStale(current, now)) {
-        try {
-          unlinkSync(path)
-        } catch {
-          // otra instancia lo liberó primero
-        }
-        continue
-      }
-      return undefined
+      // Si el lock desapareció entre el link y la lectura, NO hay que borrar
+      // nada: otra instancia pudo haber tomado el lock en ese instante.
+      if (!current) continue
+      if (!leaseIsStale(current, now)) return undefined
+      if (!recoverStaleLock(workDir, path, current, now)) return undefined
     }
+    return undefined
+  } finally {
+    releaseGuard(guard)
   }
-  return undefined
 }
 
 export function renewAudioLease(workDir: string, lease: AudioLease, now: number = Date.now()): boolean {
-  const current = readAudioLease(workDir)
-  if (!current || current.owner !== lease.owner || current.requestID !== lease.requestID) return false
-  const next = { ...current, heartbeat: now }
+  const path = audioLockPath(workDir)
+  const guard = recoveryPath(path)
+  if (!acquireGuard(guard, now, 50)) return false
   try {
-    writeFileSync(audioLockPath(workDir), JSON.stringify(next))
+    const current = readAudioLease(workDir)
+    if (!current || current.owner !== lease.owner || current.requestID !== lease.requestID) return false
+    const next = { ...current, heartbeat: now }
+    if (!replaceAtomic(path, JSON.stringify(next))) return false
     lease.heartbeat = now
     return true
-  } catch {
-    return false
+  } finally {
+    releaseGuard(guard)
   }
 }
 
 export function releaseAudioLease(workDir: string, lease: AudioLease): boolean {
-  const current = readAudioLease(workDir)
-  if (!current || current.owner !== lease.owner || current.requestID !== lease.requestID) return false
+  const path = audioLockPath(workDir)
+  const guard = recoveryPath(path)
+  if (!acquireGuard(guard, Date.now(), 100)) return false
   try {
-    unlinkSync(audioLockPath(workDir))
-    return true
-  } catch {
-    return false
+    const current = readAudioLease(workDir)
+    if (!current || current.owner !== lease.owner || current.requestID !== lease.requestID) return false
+    try {
+      unlinkSync(path)
+      return true
+    } catch {
+      return false
+    }
+  } finally {
+    releaseGuard(guard)
   }
 }
 
@@ -117,9 +233,15 @@ export function startAudioLeaseHeartbeat(
   workDir: string,
   lease: AudioLease,
   intervalMs: number = 3_000,
+  onLost?: () => void,
 ): () => void {
+  let lost = false
   const timer = setInterval(() => {
-    renewAudioLease(workDir, lease)
+    if (lost) return
+    if (!renewAudioLease(workDir, lease)) {
+      lost = true
+      onLost?.()
+    }
   }, Math.max(100, intervalMs))
   timer.unref?.()
   return () => clearInterval(timer)

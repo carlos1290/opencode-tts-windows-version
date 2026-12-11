@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -36,6 +36,18 @@ test("solo el dueño renueva y libera el lock", () => {
   assert.equal(readAudioLease(dir), undefined)
 })
 
+test("un lock de un proceso vivo espera el umbral de heartbeat", () => {
+  const lease = {
+    owner: "live",
+    requestID: 1,
+    pid: process.pid,
+    startedAt: 1,
+    heartbeat: Date.now() - 20_000,
+  }
+  assert.equal(leaseIsStale(lease), false)
+  assert.equal(leaseIsStale({ ...lease, heartbeat: Date.now() - 31_000 }), true)
+})
+
 test("un lock viejo de un proceso muerto se puede recuperar", () => {
   const dir = tempDir()
   writeFileSync(audioLockPath(dir), JSON.stringify({
@@ -49,6 +61,35 @@ test("un lock viejo de un proceso muerto se puede recuperar", () => {
   const lease = tryAcquireAudioLease(dir, "instance-b", 2)
   assert.ok(lease)
   assert.equal(readAudioLease(dir)?.owner, "instance-b")
+  releaseAudioLease(dir, lease)
+})
+
+test("la recuperación de un lock viejo se serializa con un guardián", () => {
+  const dir = tempDir()
+  const lock = audioLockPath(dir)
+  writeFileSync(lock, JSON.stringify({
+    owner: "dead",
+    requestID: 1,
+    pid: 999_999,
+    startedAt: 1,
+    heartbeat: Date.now() - 60_000,
+  }))
+  mkdirSync(`${lock}.recover`)
+  assert.equal(tryAcquireAudioLease(dir, "instance-b", 2), undefined)
+  assert.equal(readAudioLease(dir)?.owner, "dead")
+  rmdirSync(`${lock}.recover`)
+  const lease = tryAcquireAudioLease(dir, "instance-b", 2)
+  assert.ok(lease)
+  releaseAudioLease(dir, lease)
+})
+
+test("el guardián de recuperación frena la renovación del dueño", () => {
+  const dir = tempDir()
+  const lease = tryAcquireAudioLease(dir, "instance-a", 1)!
+  mkdirSync(`${audioLockPath(dir)}.recover`)
+  assert.equal(renewAudioLease(dir, lease), false)
+  rmdirSync(`${audioLockPath(dir)}.recover`)
+  assert.equal(renewAudioLease(dir, lease), true)
   releaseAudioLease(dir, lease)
 })
 

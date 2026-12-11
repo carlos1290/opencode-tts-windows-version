@@ -151,7 +151,7 @@ export default Plugin.define({
       }
     }
 
-    function killOwnProcesses(sessionID?: string): boolean {
+    function killOwnProcesses(sessionID?: string, cancelSpeechDispatcher: boolean = true): boolean {
       const hadEspeak = Boolean(espeakProc)
       piperProc?.kill()
       playerProc?.kill()
@@ -159,7 +159,7 @@ export default Plugin.define({
       piperProc = undefined
       playerProc = undefined
       espeakProc = undefined
-      if (hadEspeak) cancelDispatcher(sessionID)
+      if (hadEspeak && cancelSpeechDispatcher) cancelDispatcher(sessionID)
       return hadEspeak
     }
 
@@ -475,6 +475,9 @@ export default Plugin.define({
           piperProc = undefined
           return false
         }
+        // Si llegamos justo al techo, no hay prefetch del siguiente fragmento.
+        // Hay que salir acá; si no, el próximo ciclo intentaría await undefined.
+        if (maxSeconds > 0 && request.totalDurationSec >= maxSeconds) return true
       }
       return !request.failed
     }
@@ -497,7 +500,13 @@ export default Plugin.define({
                 () => markRequestCancelled(request),
               )
               if (lease) {
-                const stopHeartbeat = startAudioLeaseHeartbeat(WORK_DIR, lease)
+                const stopHeartbeat = startAudioLeaseHeartbeat(WORK_DIR, lease, 3_000, () => {
+                  request.cancelled = true
+                  log("lock de audio perdido; corto la lectura local")
+                  // No tocar speech-dispatcher: el lock perdido implica que otra
+                  // instancia está hablando; solo matamos procesos propios.
+                  killOwnProcesses(undefined, false)
+                })
                 try {
                   ok = await processRequest(request)
                 } finally {
