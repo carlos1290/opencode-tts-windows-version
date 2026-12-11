@@ -88,7 +88,7 @@ XDG_STATE_HOME=/ruta/xdg
 2. Se elige **la última respuesta del asistente**. Si es intermedia (`finish: tool-calls`), está en streaming o no tiene partes `text`, no se lee y no se retrocede a una respuesta vieja.
 3. Se descarta si el texto parece inglés y `languageFilter` es `"es"`. No hay traducción automática: inglés se omite; para leerlo, `languageFilter: "any"` o una voz Piper en inglés.
 4. Se reclama atómicamente por `session + message.id`, o por sesión + tiempo + hash si no hay `id`. Varias instancias no pueden leer el mismo mensaje.
-5. Se espera el **lock global de audio**; aunque haya varias instancias cargadas, solo una reproduce a la vez. El lock tiene heartbeat y se recupera si el dueño muere.
+5. Se espera el **lock global de audio**; aunque haya varias instancias cargadas, solo una reproduce a la vez. La publicación es atómica; la recuperación de un lock vencido se serializa con un guardián. Si el dueño muere, el lock se recupera; si una instancia lo pierde, corta su audio local.
 6. `clean()` prepara texto; `truncate()` solo recorta si `limit > 0`.
 7. `chunk()` trocea por oraciones (~300 caracteres); el primer fragmento se acorta para reducir silencio inicial.
 8. Piper sintetiza un WAV por fragmento; `paplay` lo reproduce; se borra el fragmento. Se pre-sintetiza N+1 mientras suena N.
@@ -106,7 +106,7 @@ src/text.ts        clean, truncate, extract, extractLastAssistant
 src/chunk.ts       troceo por oraciones
 src/state.ts       claims atómicos, poda, edad
 src/control.ts     mute, sesión activa, marcador de cancelación
-src/audio-lock.ts  lock global de audio con heartbeat
+src/audio-lock.ts  lock global de audio atómico con heartbeat y recuperación
 src/process-registry.ts  PID de Piper/Paplay/spd-say y limpieza segura
 src/language.ts    heurística de idioma (descarte de inglés)
 src/cleanup.ts     limpieza de WAV viejos
@@ -126,6 +126,8 @@ $XDG_STATE_HOME/opencode-tts/
   tts-active-session
   tts-cancel.json
   tts-audio.lock
+  tts-audio.lock.recover/         # transitorio durante recuperación
+  tts-audio.lock.*.tmp            # transitorio de escritura atómica
   tts-pids/<pid>-<uuid>.json
   tts-spoken/<sha256>
   tts-<pid>-<timestamp>-<n>.wav   # transitorio por fragmento

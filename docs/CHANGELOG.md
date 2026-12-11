@@ -2,15 +2,16 @@
 
 ## v1.1.0 — reparación de voces simultáneas, inglés e intermedios
 
-- **Una sola voz**: lock global `tts-audio.lock` con heartbeat; serializa todas las instancias del plugin. Claims atómicos siguen evitando doble lectura del mismo mensaje.
+- **Una sola voz**: lock global `tts-audio.lock` con heartbeat, publicación atómica por hard link y guardián de recuperación. Serializa todas las instancias; si una pierde el lock, corta su lectura local.
 - **Solo respuesta final**: `finalOnly` default true; descarta `finish: tool-calls`, mensajes con tools sin finish y mensajes todavía en streaming. No retrocede a una respuesta final vieja.
 - **Sesión activa**: `/tts-on` fija la sesión; la lectura automática solo atiende esa sesión. `sessionFilter: "*"` permite todas; `sessionFilter: "<id>"` fija una.
 - **Idioma**: `languageFilter: "es"` default; heurística conservadora descarta inglés claro. No traduce. `"any"` permite todo.
-- **Stop real**: marcador de cancelación compartido + chequeo por fragmento antes de sintetizar y antes de reproducir; `/tts-stop` y `/tts-off` cortan otras instancias.
+- **Stop real**: marcador de cancelación compartido + chequeo por fragmento antes de sintetizar y antes de reproducir; `/tts-stop` y `/tts-off` cortan otras instancias. Un mensaje terminado antes del stop no se lee después; `/tts-on` fuerza.
 - **PID seguros**: registro de procesos Piper/Paplay/spd-say con validación por `/proc/<pid>/cmdline`; no mata PIDs reciclados ni procesos ajenos.
 - **Mute**: `/tts-off` persiste; `/tts-on` limpia mute y sesión. Al descargar el plugin no se escribe cancelación compartida.
 - **Logs**: instancia/PID/sesión en cada lectura; estado con `audioLease`, `sessionFilter`, `cancel` y `languageFilter`.
-- **Tests**: 48 tests (nuevos: control, audio-lock, process-registry, language, finalOnly/extractLastAssistant).
+- **Techo de 25 minutos**: se corrigió el caso en que el último fragmento llegaba justo al techo y el siguiente `await` quedaba indefinido.
+- **Tests**: 52 tests (nuevos: control, audio-lock, process-registry, language, finalOnly/extractLastAssistant). Regresión simulada de 25 min: 302 fragmentos, corta en 1500 s.
 - **Limpieza**: se eliminó el fallback roto cuando Piper fallaba en el primer fragmento (ahora usa espeak-ng para el resto).
 - Versión `1.1.0`.
 
