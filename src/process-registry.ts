@@ -1,5 +1,7 @@
+import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs"
+import { isWindows } from "./platform.ts"
 
 export interface ProcessEntry {
   pid: number
@@ -32,7 +34,28 @@ export function processRegistryDir(workDir: string): string {
   return `${workDir}/tts-pids`
 }
 
+function readWindowsCmdline(pid: number): string | undefined {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined
+  try {
+    const script = [
+      "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+      `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction SilentlyContinue`,
+      "if ($p) { $p.CommandLine }",
+    ].join("; ")
+    const output = execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+      { encoding: "utf8", timeout: 3_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
+    )
+    const line = output.trim()
+    return line || undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function readProcCmdline(pid: number): string | undefined {
+  if (isWindows) return readWindowsCmdline(pid)
   try {
     return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").trim()
   } catch {

@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.2.0 — versión Windows
+
+- **Soporte nativo de Windows**: respaldo con SAPI (`System.Speech`) sin instalar dependencias.
+- **Piper para Windows**: `piper.exe` en `%LOCALAPPDATA%\piper`, con `scripts/install-piper.ps1` para descargar binario y voz es-ES.
+- **Reproducción WAV**: PowerShell + `System.Media.SoundPlayer` reemplaza a `paplay`.
+- **Estado**: `%LOCALAPPDATA%\opencode-tts` en Windows; se mantienen `TTS_STATE_DIR`, `TTS_WORK_DIR` y XDG.
+- **Procesos**: validación de PID vía `Get-CimInstance Win32_Process` en Windows (equivalente a `/proc`).
+- **Cancelación**: mata el PowerShell registrado; `/tts-stop` y `/tts-off` siguen funcionando entre instancias.
+- **Compatibilidad**: el modo Linux (Piper + `spd-say`) se conserva.
+- **Instalación**: `scripts/install.ps1` para Windows.
+- **Tests**: cobertura de helpers PowerShell, rutas Piper y `stateDir` en Windows.
+- Versión `1.2.0`.
+
 ## v1.1.0 — reparación de voces simultáneas, inglés e intermedios
 
 - **Una sola voz**: lock global `tts-audio.lock` con heartbeat, publicación atómica por hard link y guardián de recuperación. Serializa todas las instancias; si una pierde el lock, corta su lectura local.

@@ -1,5 +1,5 @@
 // Plugin de OpenCode: lee en voz alta cada respuesta del asistente.
-// Motor principal: Piper TTS (neuronal local) con respaldo espeak-ng vía spd-say.
+// Motor principal: Piper TTS local. Respaldo: SAPI en Windows, espeak-ng vía spd-say en Linux.
 import { Plugin } from "@opencode/plugin"
 import { clean, truncate, extractLastAssistant } from "./text.ts"
 import { claim as claimLock, release as releaseLock, messageKey, isMessageTooOld, pruneOldClaims } from "./state.ts"
@@ -9,10 +9,17 @@ import { wavDurationSeconds } from "./wav.ts"
 import { rotateLogIfNeeded } from "./log-rotate.ts"
 import { espeakVoiceExists } from "./espeak-voice.ts"
 import { spawn, type ChildProcess } from "node:child_process"
-import { appendFileSync, existsSync, mkdirSync, unlinkSync, readdirSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, unlinkSync, readdirSync, writeFileSync } from "node:fs"
 import { randomUUID } from "node:crypto"
-import { homedir } from "node:os"
 import { stateDir } from "./state-dir.ts"
+import {
+  choosePiper,
+  ensureWindowsHelpers,
+  isWindows,
+  POWERSHELL_BIN,
+  windowsPlayArgs,
+  windowsSayArgs,
+} from "./platform.ts"
 import {
   clearActiveSession,
   clearMutedFile,
@@ -58,6 +65,7 @@ export default Plugin.define({
   id: "tts",
   async setup(ctx: any) {
     cleanOldWavs(WORK_DIR)
+    if (isWindows) ensureWindowsHelpers(WORK_DIR)
     try {
       for (const name of readdirSync(WORK_DIR)) {
         if (name.startsWith("tts-muted-")) unlinkSync(`${WORK_DIR}/${name}`)
@@ -93,9 +101,9 @@ export default Plugin.define({
         : undefined
 
     // --- Motor Piper (neuronal local) ---------------------------------------
-    const piperBin = options.piperBin ?? `${homedir()}/.local/share/piper/piper/piper`
-    const piperVoice =
-      options.piperVoice ?? `${homedir()}/.local/share/piper/voices/es_ES-sharvard-medium.onnx`
+    const piper = choosePiper(options.piperBin, options.piperVoice)
+    const piperBin = piper.bin
+    const piperVoice = piper.voice
     const speed = Math.min(Math.max(options.speed ?? 1.25, 0.5), 3)
     const lengthScale = Math.min(Math.max(1 / speed, 0.33), 2)
     const requestedMaxMinutes = Number(options.maxMinutes ?? 30)
@@ -103,20 +111,25 @@ export default Plugin.define({
     const maxSpeechSeconds = maxMinutes * 60
     const announceCode = options.announceCode ?? true
 
-    // --- Motor de respaldo: espeak-ng vía spd-say ---------------------------
+    // --- Motor de respaldo: SAPI (Windows) / espeak-ng vía spd-say (Linux) ---
     const lang = options.lang ?? "es"
-    let voiceName: string | undefined = options.voice ?? "Alicia"
+    // En Windows `voice` es un nombre de voz SAPI; en Linux, la voz de espeak.
+    let voiceName: string | undefined = options.voice ?? (isWindows ? undefined : "Alicia")
     const module = options.module ?? "espeak-ng"
     const rate = options.rate ?? 0
+    const sapiRate = Math.max(-10, Math.min(10, Math.trunc(rate)))
 
     // ¿Hay Piper disponible? Si falta algo, respaldo automático para toda la sesión.
     let engine = options.engine ?? "piper"
-    if (engine === "piper" && !(existsSync(piperBin) && existsSync(piperVoice))) {
-      debug(`piper o la voz no están en ${piperBin} / ${piperVoice}; uso espeak-ng`)
-      engine = "espeak"
+    const piperAvailable = existsSync(piperBin) && existsSync(piperVoice)
+    if (engine === "piper" && !piperAvailable) {
+      const fallback = isWindows ? "sapi" : "espeak"
+      debug(`piper o la voz no están en ${piperBin} / ${piperVoice}; uso ${fallback}`)
+      engine = fallback
     }
+    if (isWindows && engine === "espeak") engine = "sapi"
 
-    if (voiceName) {
+    if (!isWindows && voiceName) {
       const voiceOK = await espeakVoiceExists(voiceName, lang)
       if (!voiceOK) {
         debug(`voz espeak '${voiceName}' no encontrada; uso voz default`)
@@ -139,10 +152,12 @@ export default Plugin.define({
 
     // --- Control del habla ----------------------------------------------------
     let espeakProc: ChildProcess | undefined
+    let sapiProc: ChildProcess | undefined
     let piperProc: ChildProcess | undefined
     let playerProc: ChildProcess | undefined
 
     function cancelDispatcher(sessionID?: string): void {
+      if (isWindows) return // SAPI se cancela matando su proceso
       try {
         const proc = spawn("spd-say", [sessionID ? "-S" : "-C"], { stdio: "ignore" })
         proc.on("error", () => {})
@@ -156,9 +171,11 @@ export default Plugin.define({
       piperProc?.kill()
       playerProc?.kill()
       espeakProc?.kill()
+      sapiProc?.kill()
       piperProc = undefined
       playerProc = undefined
       espeakProc = undefined
+      sapiProc = undefined
       if (hadEspeak && cancelSpeechDispatcher) cancelDispatcher(sessionID)
       return hadEspeak
     }
@@ -243,6 +260,10 @@ export default Plugin.define({
       const wav = `${WORK_DIR}/tts-${process.pid}-${Date.now()}-${++utterance}.wav`
       try { mkdirSync(WORK_DIR, { recursive: true }) } catch { /* Piper dirá si no puede escribir */ }
       return wav
+    }
+
+    function newText(): string {
+      return `${WORK_DIR}/tts-${process.pid}-${Date.now()}-${++utterance}.txt`
     }
 
     function speakEspeak(text: string, request?: SpeechRequest): Promise<SpeechResult> {
@@ -401,6 +422,136 @@ export default Plugin.define({
       })
     }
 
+    // --- Reproducción y voz en Windows ---------------------------------------
+    function playWindows(wav: string, request: SpeechRequest): Promise<SpeechResult> {
+      if (markRequestCancelled(request)) { removeFile(wav); return Promise.resolve("cancelled") }
+      return new Promise((resolve) => {
+        let settled = false
+        let player: ChildProcess
+        let registration: ProcessRegistration | undefined
+        const finish = (result: SpeechResult) => {
+          if (settled) return
+          settled = true
+          registration?.unregister()
+          if (playerProc === player) playerProc = undefined
+          removeFile(wav)
+          resolve(result)
+        }
+        const helpers = ensureWindowsHelpers(WORK_DIR)
+        try {
+          player = spawn(POWERSHELL_BIN, windowsPlayArgs(helpers.play, wav), {
+            stdio: ["ignore", "ignore", "pipe"],
+            windowsHide: true,
+          })
+        } catch (error: any) {
+          debug(`powershell no disponible (${error?.message ?? error})`)
+          removeFile(wav)
+          resolve(markRequestCancelled(request) ? "cancelled" : "failed")
+          return
+        }
+        playerProc = player
+        if (player.pid) {
+          registration = registerProcess(WORK_DIR, {
+            pid: player.pid,
+            kind: "player",
+            command: POWERSHELL_BIN,
+            needle: wav,
+            sessionID: request.sessionID,
+            instanceID: INSTANCE_ID,
+            requestID: request.id,
+            createdAt: Date.now(),
+          })
+        }
+        if (!request.firstAudioAt) request.firstAudioAt = Date.now()
+        let stderr = ""
+        player.stderr?.on("data", (chunk) => {
+          if (stderr.length < 2000) stderr += String(chunk).slice(0, 2000 - stderr.length)
+        })
+        player.on("error", (error) => {
+          debug(`powershell no disponible (${error.message})`)
+          finish(markRequestCancelled(request) ? "cancelled" : "failed")
+        })
+        player.on("close", (code, signal) => {
+          if (signal || markRequestCancelled(request)) return finish("cancelled")
+          if (code === 0) return finish("ok")
+          debug(`SoundPlayer falló (${stderr.trim() || `código ${code}`})`)
+          finish("failed")
+        })
+      })
+    }
+
+    function speakSapi(text: string, request?: SpeechRequest): Promise<SpeechResult> {
+      if (request && markRequestCancelled(request)) return Promise.resolve("cancelled")
+      const textFile = newText()
+      try {
+        mkdirSync(WORK_DIR, { recursive: true })
+        writeFileSync(textFile, text, "utf8")
+      } catch (error: any) {
+        debug(`no se pudo escribir texto para SAPI: ${error?.message ?? error}`)
+        return Promise.resolve(request && markRequestCancelled(request) ? "cancelled" : "failed")
+      }
+      return new Promise((resolve) => {
+        let settled = false
+        let proc: ChildProcess
+        let registration: ProcessRegistration | undefined
+        const finish = (result: SpeechResult) => {
+          if (settled) return
+          settled = true
+          registration?.unregister()
+          if (sapiProc === proc) sapiProc = undefined
+          removeFile(textFile)
+          resolve(result)
+        }
+        const helpers = ensureWindowsHelpers(WORK_DIR)
+        try {
+          proc = spawn(POWERSHELL_BIN, windowsSayArgs(helpers.say, textFile, voiceName, sapiRate), {
+            stdio: ["ignore", "ignore", "pipe"],
+            windowsHide: true,
+          })
+        } catch (error: any) {
+          debug(`powershell no disponible (${error?.message ?? error})`)
+          removeFile(textFile)
+          resolve(request && markRequestCancelled(request) ? "cancelled" : "failed")
+          return
+        }
+        sapiProc = proc
+        if (proc.pid) {
+          registration = registerProcess(WORK_DIR, {
+            pid: proc.pid,
+            kind: "sapi",
+            command: POWERSHELL_BIN,
+            needle: textFile,
+            sessionID: request?.sessionID,
+            instanceID: INSTANCE_ID,
+            requestID: request?.id,
+            createdAt: Date.now(),
+          })
+        }
+        if (request && !request.firstAudioAt) request.firstAudioAt = Date.now()
+        let stderr = ""
+        proc.stderr?.on("data", (chunk) => {
+          if (stderr.length < 2000) stderr += String(chunk).slice(0, 2000 - stderr.length)
+        })
+        proc.on("error", (error) => {
+          debug(`SAPI: ${error.message}`)
+          finish(request && markRequestCancelled(request) ? "cancelled" : "failed")
+        })
+        proc.on("close", (code, signal) => {
+          if (signal || (request && markRequestCancelled(request))) return finish("cancelled")
+          if (code !== 0) debug(`SAPI falló (${stderr.trim() || `código ${code}`})`)
+          finish(code === 0 ? "ok" : "failed")
+        })
+      })
+    }
+
+    function speakFallback(text: string, request?: SpeechRequest): Promise<SpeechResult> {
+      return isWindows ? speakSapi(text, request) : speakEspeak(text, request)
+    }
+
+    function playAudio(wav: string, request: SpeechRequest): Promise<SpeechResult> {
+      return isWindows ? playWindows(wav, request) : playPaplay(wav, request)
+    }
+
     async function processRequest(request: SpeechRequest): Promise<boolean> {
       if (markRequestCancelled(request)) return true
       const maxSeconds = maxSpeechSeconds
@@ -448,21 +599,21 @@ export default Plugin.define({
             }
             if (markRequestCancelled(request)) { removeFile(synthesis.wav); await discardPrefetch(); return true }
 
-            const played = await playPaplay(synthesis.wav, request)
+            const played = await playAudio(synthesis.wav, request)
             if (played === "cancelled" || markRequestCancelled(request)) { await discardPrefetch(); return true }
             if (played === "ok") {
               result = "ok"
             } else {
-              debug("paplay falló; uso espeak-ng")
-              result = await speakEspeak(text, request)
+              debug(`${isWindows ? "SoundPlayer" : "paplay"} falló; uso ${isWindows ? "SAPI" : "espeak-ng"}`)
+              result = await speakFallback(text, request)
             }
           } else {
-            debug(`${synthesis.status}; uso espeak-ng para el resto`)
+            debug(`${synthesis.status}; uso ${isWindows ? "SAPI" : "espeak-ng"} para el resto`)
             piperActive = false
-            result = await speakEspeak(text, request)
+            result = await speakFallback(text, request)
           }
         } else {
-          result = await speakEspeak(text, request)
+          result = await speakFallback(text, request)
         }
 
         if (result === "ok") request.chunksPlayed++
@@ -548,7 +699,8 @@ export default Plugin.define({
         const firstPieces = chunk(chunks[0], 120)
         if (firstPieces.length > 1) chunks.splice(0, 1, ...firstPieces)
       }
-      log(`hablando con ${engine === "piper" ? "piper" : "espeak-ng"} (${text.length} caracteres, ${chunks.length} fragmentos, velocidad x${speed}, sesión ${sessionID})`)
+      const engineLabel = engine === "piper" ? "piper" : isWindows ? "sapi" : "espeak-ng"
+      log(`hablando con ${engineLabel} (${text.length} caracteres, ${chunks.length} fragmentos, velocidad x${speed}, sesión ${sessionID})`)
       return new Promise((resolve) => {
         speechQueue.push({
           id: ++requestID,
